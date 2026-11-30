@@ -4024,11 +4024,13 @@ float Creature::GetHealthMultiplierForTarget(WorldObject const* target) const
     if (!HasScalableLevels())
         return 1.0f;
 
-    uint8 levelForTarget = GetLevelForTarget(target);
-    if (getLevel() < levelForTarget)
+    // the client rescales the health it is sent by the ratio of the base health at the level it sees to the one at the
+    // creature's own level, upwards as well as downwards: a blow is divided by that same ratio
+    double const nativeHealth = double(GetMaxHealthByLevel(getLevel()));
+    if (nativeHealth <= 0.0)
         return 1.0f;
 
-    return double(GetMaxHealthByLevel(levelForTarget)) / double(GetCreateHealth());
+    return double(GetMaxHealthByLevel(GetLevelForTarget(target))) / nativeHealth;
 }
 
 float Creature::GetBaseDamageForLevel(uint8 level) const
@@ -4059,23 +4061,6 @@ float Creature::GetDamageMultiplierForTarget(WorldObject const* target) const
     uint8 levelForTarget = GetLevelForTarget(target);
 
     return GetBaseDamageForLevel(levelForTarget) / GetBaseDamageForLevel(getLevel());
-}
-
-float Creature::GetBaseArmorForLevel(uint8 level) const
-{
-    CreatureTemplate const* cInfo = GetCreatureTemplate();
-    CreatureBaseStats const* stats = sObjectMgr->GetCreatureBaseStats(level, cInfo->unit_class);
-    return stats->GenerateArmor(cInfo);
-}
-
-float Creature::GetArmorMultiplierForTarget(WorldObject const* target) const
-{
-    if (!HasScalableLevels())
-        return 1.0f;
-
-    uint8 levelForTarget = GetLevelForTarget(target);
-
-    return GetBaseArmorForLevel(levelForTarget) / GetBaseArmorForLevel(getLevel());
 }
 
 void Creature::ClearLootList()
