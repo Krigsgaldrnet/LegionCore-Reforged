@@ -6506,12 +6506,11 @@ TrainerSpellState Player::GetTrainerSpellState(TrainerSpell const* trainer_spell
         if (!IsSpellFitByClassAndRace(trainer_spell->learnedSpell[i]))
             return TRAINER_SPELL_RED;
 
-        if (uint32 prevSpell = sSpellMgr->GetPrevSpellInChain(trainer_spell->learnedSpell[i]))
-        {
-            // check prev.rank requirement
-            if (prevSpell && !const_cast<Player*>(this)->HasSpell(prevSpell))
-                return TRAINER_SPELL_RED;
-        }
+        // a skill requirement already gates the rank: Legion First Aid only needs First Aid (1), not the Draenor rank
+        if (!trainer_spell->reqSkill)
+            if (uint32 prevSpell = sSpellMgr->GetPrevSpellInChain(trainer_spell->learnedSpell[i]))
+                if (!const_cast<Player*>(this)->HasSpell(prevSpell))
+                    return TRAINER_SPELL_RED;
 
         for (auto const& requirePair : sSpellMgr->GetSpellsRequiredForSpellBounds(trainer_spell->learnedSpell[i]))
             if (!const_cast<Player*>(this)->HasSpell(requirePair.second)) // check additional spell requirement
@@ -7559,7 +7558,16 @@ void Player::RepopAtGraveyard(bool outInstance /*= false*/)
                 ClosestGrave = outdoorPvP->GetClosestGraveyard(this);
         }
         else
-            ClosestGrave = sObjectMgr->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId(), GetTeam());
+        {
+            // out of a dungeon (a boss fight going on, a logout while dead): the graveyard is the one at its way out. Looked for
+            // from inside, it was any graveyard linked to the dungeon's zone, Dalaran among them, far from the corpse
+            if (GetMap()->IsDungeon())
+                if (AreaTriggerStruct const* wayOut = sAreaTriggerDataStore->GetGoBackTrigger(GetMapId()))
+                    ClosestGrave = sObjectMgr->GetClosestGraveYard(wayOut->target_X, wayOut->target_Y, wayOut->target_Z, wayOut->target_mapId, GetTeam());
+
+            if (!ClosestGrave)
+                ClosestGrave = sObjectMgr->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId(), GetTeam());
+        }
     }
 
     // stop countdown until repop
@@ -10262,6 +10270,7 @@ void Player::UpdateArea(uint32 newArea)
 	}
 
     PrepareAreaQuest(newArea);
+    sScriptMgr->OnPlayerUpdateArea(this, newArea);
 
     // previously this was in UpdateZone (but after UpdateArea) so nothing will break
     pvpInfo.inNoPvPArea = false;
@@ -19859,10 +19868,26 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     SetCanDelayTeleport(false);
 }
 
+// A hidden server-side quest (tracking flag) handed in by a spell: no log, no reward, but what waits for it must hear of it,
+// as for a quest handed in (the third objective of A Choice of Allies is "quest 48603 completed")
 void Player::SetRewardedQuest(uint32 quest_id)
 {
-    m_RewardedQuests.insert(quest_id);
+    bool const isNew = m_RewardedQuests.insert(quest_id).second;
     m_RewardedQuestsSave[quest_id] = QUEST_DEFAULT_SAVE_TYPE;
+    if (!isNew)
+        return;
+
+    SetQuestCompletedBit(sDB2Manager.GetQuestUniqueBitFlag(quest_id), true);
+
+    if (Quest const* quest = sQuestDataStore->GetQuestTemplate(quest_id))
+        UpdateAchievementCriteria(CRITERIA_TYPE_COMPLETE_QUEST, quest_id, quest->QuestInfoID);
+
+    AddDelayedEvent(100, [this, quest_id]() -> void
+    {
+        PhaseUpdateData phaseUdateData;
+        phaseUdateData.AddQuestUpdate(quest_id);
+        GetPhaseMgr().NotifyConditionChanged(phaseUdateData);
+    });
 }
 
 void Player::FailQuest(uint32 questId)
@@ -22596,7 +22621,10 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
     }
 
     // if the player is in an instance and it has been reset in the meantime teleport him to the entrance
-    if (instanceId && !sInstanceSaveMgr->GetInstanceSave(instanceId) && !map->IsBattlegroundOrArena() && !map->CanCreatedZone() && !map->IsGarrison())
+    // a quest scenario is rebuilt at the step saved for the player (Scenario::RestoreSavedStep): he stays where he logged
+    // out instead of being sent to a safe location, which for most scenario maps is outside the playable area
+    bool const questScenario = map->IsScenario() && !map->isChallenge();
+    if (instanceId && !questScenario && !sInstanceSaveMgr->GetInstanceSave(instanceId) && !map->IsBattlegroundOrArena() && !map->CanCreatedZone() && !map->IsGarrison())
     {
         AreaTriggerStruct const* at = sAreaTriggerDataStore->GetMapEntranceTrigger(mapId);
         if (at)
@@ -38605,6 +38633,54 @@ float Player::GetRateLegendaryDrop(bool isBoss, bool isRareOrGo, bool isOplote, 
     return rate;
 }
 
+// The allied races' choice of an ally shows every race, as on the official servers: one the player has not
+// unlocked yet keeps its place, its button renamed, with what is still missing. The 7.3.5 client cannot grey a
+// choice button (its disabled state came with 8.0), and hiding the response left the window empty
+static bool IsChoiceShowingLockedResponses(int32 choiceId)
+{
+    return choiceId == 308 || choiceId == 322; // Horde, Alliance: "Which of the possible allies do you want to attract?"
+}
+
+// The achievements a locked response still asks for: its gate achievement (an account requirement such as 12447)
+// stands for others (You Are Now Prepared!, exalted with a faction), listed one by one when they are known
+static std::string DescribeMissingChoiceRequirements(Player* player, uint32 responseId, LocaleConstant locale)
+{
+    std::string list;
+    for (Condition const* condition : sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_PLAYER_CHOICE_RESPONS, responseId))
+    {
+        if (condition->ConditionType != CONDITION_ACHIEVEMENT || condition->NegativeCondition)
+            continue;
+
+        AchievementEntry const* gate = sAchievementStore.LookupEntry(condition->ConditionValue1);
+        if (!gate || player->HasAchieved(gate->ID))
+            continue;
+
+        std::vector<AchievementEntry const*> missing;
+        if (CriteriaTree const* tree = sAchievementMgr->GetCriteriaTree(gate->CriteriaTree))
+            for (CriteriaTree const* child : tree->Children)
+                if (child->Criteria && child->Criteria->Entry && child->Criteria->Entry->Type == CRITERIA_TYPE_COMPLETE_ACHIEVEMENT)
+                    if (AchievementEntry const* needed = sAchievementStore.LookupEntry(child->Criteria->Entry->Asset))
+                        if (!player->HasAchieved(needed->ID))
+                            missing.push_back(needed);
+
+        if (missing.empty())
+            missing.push_back(gate);
+
+        for (AchievementEntry const* needed : missing)
+        {
+            list += "\n- ";
+            list += needed->Title->Get(locale);
+        }
+    }
+    return list;
+}
+
+bool Player::IsLockedChoiceResponse(int32 choiceId, uint32 responseId)
+{
+    return IsChoiceShowingLockedResponses(choiceId) &&
+        !sConditionMgr->IsObjectMeetToConditions(this, sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_PLAYER_CHOICE_RESPONS, responseId));
+}
+
 void Player::SendDisplayPlayerChoice(ObjectGuid sender, int32 choiceId)
 {
     auto playerChoice = sObjectMgr->GetPlayerChoice(choiceId);
@@ -38632,8 +38708,13 @@ void Player::SendDisplayPlayerChoice(ObjectGuid sender, int32 choiceId)
     {
         auto const& playerChoiceResponseTemplate = playerChoice->Responses[i];
 
+        bool locked = false;
         if (!sConditionMgr->IsObjectMeetToConditions(this, sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_PLAYER_CHOICE_RESPONS, playerChoiceResponseTemplate.ResponseId)))
-            continue;
+        {
+            if (!IsChoiceShowingLockedResponses(choiceId))
+                continue;
+            locked = true;
+        }
 
         // a response is not hidden because its reward is already owned (no such rule on TrinityCore)
 //        if (playerChoiceResponseTemplate.Reward)
@@ -38667,6 +38748,14 @@ void Player::SendDisplayPlayerChoice(ObjectGuid sender, int32 choiceId)
                 ObjectMgr::GetLocaleString(playerChoiceResponseLocale->Description, locale, playerChoiceResponse.Description);
                 ObjectMgr::GetLocaleString(playerChoiceResponseLocale->Confirmation, locale, playerChoiceResponse.Confirmation);
             }
+        }
+
+        if (locked)
+        {
+            bool const french = GetSession()->GetSessionDbcLocale() == LOCALE_frFR;
+            playerChoiceResponse.Answer = french ? "Pr\xC3\xA9requis manquants" : "Missing requirements";
+            playerChoiceResponse.Description += french ? "\n\n|cffff2020Pr\xC3\xA9requis manquants :|r" : "\n\n|cffff2020Missing requirements:|r";
+            playerChoiceResponse.Description += DescribeMissingChoiceRequirements(this, playerChoiceResponseTemplate.ResponseId, GetSession()->GetSessionDbcLocale());
         }
 
         if (playerChoiceResponseTemplate.Reward)
