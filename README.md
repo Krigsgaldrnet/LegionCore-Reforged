@@ -17,32 +17,31 @@
 
 ## About
 
-Legion 7.3.5 is gone from the official servers. **Reforged brings it back** and keeps it as close as possible to the original, with every piece of content playable.
-
-**This is still Legion.** We do not rewrite the expansion or change how it plays. We refine it: small adjustments, often hard to notice, that fix what was not built right in the first place and make the experience better. Nothing that turns the game upside down.
+Legion 7.3.5 is gone from the official servers. **LegionCore - Reforged brings it back** and keeps it as close as possible to the original.
 
 The core descends from LegionCore 7.3.5, built on the 2020 UWOW source, itself derived from an early [TrinityCore](https://github.com/TrinityCore/TrinityCore).
 
+The core has been modernized, and it is more stable and cleaner: thousands of errors and dozens of crashes fixed, and dead code removed, for a much more stable server and a cleaner code base.
+
 ## What is different
 
-- **Progressive tiers, if you want them**: a realm can relive Legion patch by patch, from 7.0 to 7.3.5, with content, currencies, item levels, quests and zones following the active patch. It is an option: by default the realm runs the full 7.3.5 content.
-- **Raids released at your own pace**: a raid stays closed until its tier is open, then each difficulty and LFR wing can be opened on its own.
-- **Artifact Knowledge back to its 7.0 design**: the late-patch boosts made Artifact Power explode and unbalanced the game. Knowledge follows the original pace, with an optional weekly Knowledge book.
-- **Wakening Essence gains back to their earlier value**: patch 7.3.5 multiplied the gains by six. They stay at the earlier amounts, and prices do not change.
-- **Damage variance**: a small random spread on each hit, for players and creatures, in PvE and PvP. It arrived with the 8.x updates and can be adjusted or turned off.
-- **Quality of life**: small improvements that stay within what Legion could have shipped.
+A few things differ from retail on purpose, and everything is explained in the Information page of the development tracker.
+
+👉 **[Information](https://titans-project.github.io/#info)**
+
+## Content status
+
+Want to know what's already available before you start playing? The development tracker lets you follow the progress of most aspects of the game, from dungeons and raids to classes, holidays, events, the storyline, and more.
+
+👉 **[The development tracker](https://titans-project.github.io/)**
+
+👉 **[The content timeline](https://titans-project.github.io/#timeline)**
 
 ## Contributing
 
 **Your bug reports are what move this project forward.** Legion is a huge expansion and a small team cannot test all of it alone. Every report helps.
 
 - **Test and report**: play, and whenever something does not behave as it did on retail, [open an issue](https://github.com/Titans-Project/LegionCore-Reforged/issues/new?template=bug_report.md) using the template. Describe what you did, what you expected and what happened; IDs and screenshots help a lot. Reports are read and fixed quickly.
-
-## Content status
-
-Want to know what already works before you play? The **[development tracker](https://titans-project.github.io)** follows the state of every part of the game, from dungeons and raids to class halls, holidays and starting zones, and gathers the notes of every update.
-
-👉 **[titans-project.github.io](https://titans-project.github.io)**
 
 ## Getting started
 
