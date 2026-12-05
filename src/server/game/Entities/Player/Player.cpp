@@ -108,6 +108,7 @@
 #include "SpellMgr.h"
 #include "SpellPackets.h"
 #include "TalentPackets.h"
+#include "Timewalking.h"
 #include "ToyPackets.h"
 #include "TradeData.h"
 #include "Transport.h"
@@ -953,6 +954,25 @@ bool Player::Create(ObjectGuid::LowType guidlow, WorldPackets::Character::Charac
         if (PlayerInfo const* allInfo = sObjectMgr->GetPlayerInfo(RACE_NONE, CLASS_NONE))
             for (auto const& itr : allInfo->item)
                 StoreNewItemInBestSlots(itr.item_id, itr.item_amount, true, itr.item_bonusListIDs);
+
+        // AlliedRaces.Unlocked: no recruitment, so an allied race starts with its race's mount and tabard
+        if (sWorld->getBoolConfig(CONFIG_ALLIED_RACES_UNLOCKED))
+        {
+            uint32 mount = 0;
+            uint32 tabard = 0;
+            switch (getRace())
+            {
+                case RACE_NIGHTBORNE:           mount = 156487; tabard = 157759; break;    // Nightborne Manasaber, Shal'dorei Tabard
+                case RACE_HIGHMOUNTAIN_TAUREN:  mount = 155662; tabard = 157757; break;    // Highmountain Thunderhoof, Highmountain Tabard
+                case RACE_VOID_ELF:             mount = 156486; tabard = 157758; break;    // Starcursed Voidstrider, Ren'dorei Tabard
+                case RACE_LIGHTFORGED_DRAENEI:  mount = 155656; tabard = 157756; break;    // Lightforged Felcrusher, Lightforged Tabard
+                default: break;
+            }
+            if (mount)
+                StoreNewItemInBestSlots(mount, 1);
+            if (tabard)
+                StoreNewItemInBestSlots(tabard, 1);
+        }
     }
 
     for (uint8 i = INVENTORY_SLOT_ITEM_START; i < GetInventoryEndSlot(); ++i)
@@ -7567,8 +7587,29 @@ void Player::RepopAtGraveyard(bool outInstance /*= false*/)
             // out of a dungeon (a boss fight going on, a logout while dead): the graveyard is the one at its way out. Looked for
             // from inside, it was any graveyard linked to the dungeon's zone, Dalaran among them, far from the corpse
             if (GetMap()->IsDungeon())
+            {
                 if (AreaTriggerStruct const* wayOut = sAreaTriggerDataStore->GetGoBackTrigger(GetMapId()))
                     ClosestGrave = sObjectMgr->GetClosestGraveYard(wayOut->target_X, wayOut->target_Y, wayOut->target_Z, wayOut->target_mapId, GetTeam());
+                // Legion dungeons have no way out in the client data (no corpse map), only graveyards of their own: the ghost
+                // waits at the closest one until the fight is over, instead of a graveyard of the zone anywhere on the Broken Isles
+                else if (InstanceMap* inst = GetMap()->ToInstanceMap())
+                {
+                    if (WorldLocation const* inside = inst->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ()))
+                    {
+                        m_deathTimer = 0;
+                        SafeTeleport(inside->GetMapId(), inside->GetPositionX(), inside->GetPositionY(), inside->GetPositionZ() + 2.0f, inside->GetOrientation());
+                        if (isDead())
+                        {
+                            WorldPackets::Misc::DeathReleaseLoc packet;
+                            packet.MapID = inside->GetMapId();
+                            packet.Loc = Position(inside->GetPositionX(), inside->GetPositionY(), inside->GetPositionZ());
+                            SendDirectMessage(packet.Write());
+                        }
+                        RemoveFlag(PLAYER_FIELD_PLAYER_FLAGS, PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
+                        return;
+                    }
+                }
+            }
 
             if (!ClosestGrave)
                 ClosestGrave = sObjectMgr->GetClosestGraveYard(GetPositionX(), GetPositionY(), GetPositionZ(), GetMapId(), GetTeam());
@@ -9920,6 +9961,15 @@ void Player::ModifyCurrency(uint32 id, int32 count, bool sendInChat/* = false*/,
 
     if (id == 1508 || id == 1533)
     {
+        // the data holds the 7.3.5 amounts, six times the earlier ones; the rate scales the earlier ones
+        if (id == 1533 && count > 0 && !ignoreMultipliers)
+        {
+            float const rate = sWorld->getRate(RATE_WAKENING_ESSENCE);
+            if (rate <= 0.0f)
+                return;
+            count = std::max<int32>(1, int32(count * rate / 6.0f + 0.5f));
+        }
+
         // if patch 7.3+ is not enabled we convert Wakening Essence and Veiled Argunite to gold
         if (count > 0 && sWorld->getIntConfig(CONFIG_LEGION_ENABLED_PATCH) < PATCH_7_3)
         {
@@ -11970,9 +12020,18 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, bool AoeLoot, uint8 p
 
         bool personal = go->IsPersonal();
 
+        // A timewalking raid's boss chest gives every player one roll of its timewalking loot, like a boss
+        // of the same raid: a second roll is refused once the first loot is taken.
+        uint32 const timewalkingLootId = GetMap()->GetLootDifficulty() == DIFFICULTY_TIMEWALKING_RAID ? Timewalking::GetRaidChestLootId(go->GetEntry()) : 0;
+        if (timewalkingLootId && !go->AddTimewalkingLooter(GetGUID()) && !lootPesonal->personal)
+        {
+            SendLootRelease(guid);
+            return;
+        }
+
         if (go->getLootState() == GO_READY || personal)
         {
-            uint32 lootid = go->GetGOInfo()->GetLootId();
+            uint32 lootid = timewalkingLootId ? timewalkingLootId : go->GetGOInfo()->GetLootId();
 
             //TODO: fix this big hack
             if ((go->GetEntry() == BG_AV_OBJECTID_MINE_N || go->GetEntry() == BG_AV_OBJECTID_MINE_S))
@@ -11990,7 +12049,7 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, bool AoeLoot, uint8 p
                 {
                     TC_LOG_DEBUG("loot", "Player::SendLoot DungeonEncounter %i dungeonEncounterID %i", go->GetGOInfo()->chest.DungeonEncounter, lootPesonal->dungeonEncounterID);
 
-                    if (!lootPesonal->dungeonEncounterID) // This loot generate in Unit::GeneratePersonalLoot
+                    if (timewalkingLootId ? !lootPesonal->personal : !lootPesonal->dungeonEncounterID) // This loot generate in Unit::GeneratePersonalLoot
                     {
                         lootPesonal->clear();
                         lootPesonal->personal = true;
@@ -12000,6 +12059,8 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, bool AoeLoot, uint8 p
                             lootPesonal->chance = plData->chance;
                             lootPesonal->isBoss = true;
                         }
+                        else if (timewalkingLootId)
+                            lootPesonal->isBoss = true;                 // a boss's roll, at the default chance
                         lootPesonal->FillLoot(lootid, LootTemplates_Gameobject, this, true, false, go);
 
                         uint32 mingold = go->GetGOInfo()->MinGold;
@@ -15541,6 +15602,8 @@ Item* Player::StoreNewItem(ItemPosCountVec const& dest, uint32 itemID, bool upda
     item = StoreItem(dest, item, update);
     if (!item)
         return nullptr;
+
+    item->UpgradeLegendary(true);
 
     if (item->GetTemplate()->IsLegendaryLoot())
         AllLegendarys.insert(item->GetEntry());
@@ -19634,6 +19697,10 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
         {
             if (uint32 currencyId = quest->RewardCurrencyId[i])
             {
+                // the first random battleground win of the day awards Wakening Essences since 7.3.5
+                if (currencyId == 1533 && (quest_id == 41710 || quest_id == 41711) && sWorld->getIntConfig(CONFIG_LEGION_ENABLED_PATCH) < PATCH_7_3_5)
+                    continue;
+
                 if (uint32 countCurrency = quest->RewardCurrencyCount[i])
                 {
                     countCurrency *= sDB2Manager.GetCurrencyPrecision(currencyId);
@@ -19843,6 +19910,12 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
 
     MarkGarrisonCampaignWeek(quest_id);
     MarkGarrisonInvasion(quest_id);
+
+    // A Hero's Weapon opens the third relic slot of the artifact in hand
+    if (quest_id == GetQuestForUnLockThirdSocket())
+        if (Item* artifact = GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND))
+            if (artifact->GetTemplate()->GetArtifactID())
+                UnLockThirdSocketIfNeed(artifact);
 
     // Must come after the insert in m_RewardedQuests because of spell_area check
     RemoveActiveQuest(quest_id);
@@ -28989,7 +29062,7 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
     }
 
     // the list hides what the conditions refuse; a forged slot must not buy it anyway
-    if (!isGameMaster() && (!sConditionMgr->IsObjectMeetToConditions(this, creature, sConditionMgr->GetConditionsForNpcVendorEvent(creature->GetEntry(), item))
+    if (!isGameMaster() && (!sWorld->IsVendorItemOpen(item) || !sConditionMgr->IsObjectMeetToConditions(this, creature, sConditionMgr->GetConditionsForNpcVendorEvent(creature->GetEntry(), item))
         || !sConditionMgr->IsObjectMeetToConditions(this, creature, sConditionMgr->GetConditionsForNotGroupedEntry(CONDITION_SOURCE_TYPE_NPC_VENDOR, item))))
     {
         SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item);
@@ -37546,9 +37619,9 @@ void Player::UnLockThirdSocketIfNeed(Item* item)
     if (!unlock)
         return;
 
+    // The third relic slot opens with A Hero's Weapon, the last quest of the class hall campaign, from the
+    // Legion launch on: the 7.3.5 data (PlayerCondition 42709) only asks for level 110.
     uint32 bonusID = unlock->ItemBonusListID;
-    uint32 questID = GetQuestForUnLockThirdSocket();
-
 
     if (item->GetTotalPurchasedArtifactPowers() > 35 && !item->GetModifier(ITEM_MODIFIER_ARTIFACT_TIER) && sWorld->getBoolConfig(CONFIG_ARTIFACT_TIER_ENABLE))
     {
@@ -37593,10 +37666,12 @@ void Player::UnLockThirdSocketIfNeed(Item* item)
         if (bonusListID == bonusID)
             return;
 
-    unlock = sDB2Manager.GetArtifactUnlock(item->GetTemplate()->GetArtifactID());
-    if (unlock)
-        if (sConditionMgr->IsPlayerMeetingCondition(this, unlock->PlayerConditionID))
+    if (uint32 const questId = GetQuestForUnLockThirdSocket())
+        if (GetQuestRewardStatus(questId))
+        {
             item->AddBonuses(bonusID);
+            item->SetState(ITEM_CHANGED, this);
+        }
 }
 
 void Player::ChaeckSeamlessTeleport(uint32 newZoneOrArea, bool isArea)
