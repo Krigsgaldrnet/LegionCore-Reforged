@@ -917,8 +917,13 @@ void Creature::UpdateMovementFlags()
 
     bool isInAir = (G3D::fuzzyGt(posZ, ground + 0.05f) || G3D::fuzzyLt(posZ, ground - 0.05f)); // Can be underground too, prevent the falling
 
+    // a flying pet or companion of a player moves like a walker, as the retail data has it (TDB 7.3.5 gives the young
+    // dragonhawk ground and water only): the model's own stand and run animations hold it in the air, while flown at
+    // the ground height its owner walks at, it went along the ground with its body as soon as it moved
+    bool const playerFlyerOnGround = IsControlledByPlayer() && GetMovementTemplate().IsFlightAllowed() && !GetMovementTemplate().IsGroundAllowed();
+
     // Creature has a flight state enabled in db
-    if (GetMovementTemplate().IsFlightAllowed() && (isInAir || !GetMovementTemplate().IsGroundAllowed()) && !IsFalling())
+    if (GetMovementTemplate().IsFlightAllowed() && (isInAir || !GetMovementTemplate().IsGroundAllowed()) && !IsFalling() && !playerFlyerOnGround)
     {
         if (GetMovementTemplate().CanFly())
             SetCanFly(true);
@@ -2649,8 +2654,9 @@ bool Creature::canStartAttack(Unit const* who, bool force) const
                 if (IsWithinDistInMap(victim, sWorld->getFloatConfig(CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS)))
                     force = true;
 
-        // this check never happent in LoS for neutralToALL creatures as they by default have reactorAI or PassiveAI
-        if (!force && (/*IsNeutralToAll() || */!IsWithinDistInMap(who, GetAttackDistance(who) + m_CombatDistance, true, true)))
+        // a creature neutral to all never starts a fight on sight, as in TrinityCore: one with a script of its own (the
+        // default AI already keeps out of this) went for a player who had only switched his attack on from afar
+        if (!force && (IsNeutralToAll() || !IsWithinDistInMap(who, GetAttackDistance(who) + m_CombatDistance, true, true)))
             return false;
     }
 
@@ -3347,8 +3353,9 @@ bool Creature::_IsTargetAcceptable(const Unit* target) const
     if (myVictim == target || targetVictim == this || IsHostileTo(target))
         return true;
 
-    // if the target's victim is friendly, and the target is neutral, the target is acceptable
-    if (targetVictim && IsFriendlyTo(targetVictim))
+    // if the target's victim is friendly, and the target is neutral, the target is acceptable; not for a player or his pet,
+    // that a creature neutral to him would otherwise join a fight he started against one of its kind
+    if (targetVictim && IsFriendlyTo(targetVictim) && !target->IsControlledByPlayer())
         return true;
 
     // if the target's victim is not friendly, or the target is friendly, the target is not acceptable
